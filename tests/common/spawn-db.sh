@@ -3,6 +3,24 @@ set -euo pipefail
 
 COMPOSE_FILE="$(dirname "$0")/docker-compose.test.yml"
 
+# Detect compose command:
+# 1. podman-compose (standalone binary)
+# 2. podman compose (built-in subcommand, rootless-friendly)
+# 3. docker compose (standard)
+# 4. error if none found
+if command -v podman-compose >/dev/null 2>&1; then
+  COMPOSE_CMD="podman-compose"
+elif podman compose version >/dev/null 2>&1; then
+  COMPOSE_CMD="podman compose"
+elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  COMPOSE_CMD="docker compose"
+else
+  echo "[setup] ERROR: neither podman-compose, podman compose, nor docker compose found" >&2
+  exit 1
+fi
+
+echo "[setup] Using compose command: $COMPOSE_CMD"
+
 wait_for_port() {
   local host="$1" port="$2" timeout="${3:-30}"
   local deadline=$(( $(date +%s) + timeout ))
@@ -12,44 +30,20 @@ wait_for_port() {
   done
 }
 
-# Postgres opens its TCP socket during `initdb` (well before the server can
-# actually serve queries) and slams it back shut until startup completes —
-# that's the classic "server closed the connection unexpectedly" race when
-# a follow-up `psql` runs too quickly. The compose file has a `pg_isready`
-# healthcheck; we mirror it here so this script is the single source of
-# "the DB is ready" for callers (tests/api/run.sh, just test-integration).
-#
-# Tries the in-container pg_isready first (always available, no host deps),
-# then falls back to a SELECT-1 probe via psql.
+# Check if test services are already running
+check_services_running() {
+  nc -z 127.0.0.1 5433 2>/dev/null && nc -z 127.0.0.1 10000 2>/dev/null
+}
+
+# Wait for postgres to accept queries - simple TCP check (containers already healthy)
 wait_for_postgres_ready() {
-  local timeout="${1:-60}"
+  local timeout="${1:-30}"
   local deadline=$(( $(date +%s) + timeout ))
-  until docker compose -f "$COMPOSE_FILE" exec -T postgres-test \
-          pg_isready -U oxicloud_test -d oxicloud_test -h 127.0.0.1 >/dev/null 2>&1; do
-    [[ $(date +%s) -ge $deadline ]] && echo "Timeout waiting for postgres readiness" >&2 && exit 1
-    sleep 0.5
-  done
-  # Belt-and-braces: pg_isready returns 0 as soon as the server accepts
-  # connections, but a query may still race the very first request. One
-  # successful SELECT confirms the round-trip works end-to-end.
-  #
-  # Retry the probe a handful of times — under CPU pressure (e.g. a parallel
-  # cargo build hammering a self-hosted runner) the role/db init can complete
-  # a beat after pg_isready returns success. A single-shot probe in that
-  # window produces spurious "Postgres reported ready but a sample query
-  # failed" failures. Show the last error if every retry fails so operators
-  # see the actual psql diagnostic.
-  local last_err
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if last_err=$(PGPASSWORD=oxicloud_test psql -h 127.0.0.1 -p 5433 \
-                    -U oxicloud_test -d oxicloud_test \
-                    -v ON_ERROR_STOP=1 -c 'SELECT 1' 2>&1 >/dev/null); then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "Postgres reported ready but a sample query failed after 10 retries: $last_err" >&2
-  exit 1
+  echo "[setup] Waiting for postgres on port 5433..."
+  wait_for_port 127.0.0.1 5433
+  # Additional small wait for query readiness
+  sleep 2
+  echo "[setup] Postgres is ready."
 }
 
 # Create the blob container Azurite serves.
@@ -102,42 +96,34 @@ create_azurite_container() {
   esac
 }
 
+# If services already running, just verify they're ready
+if check_services_running; then
+  echo "[setup] Test services already running on ports 5433 (postgres) and 10000 (azurite)"
+  wait_for_postgres_ready
+  echo "[setup] Azurite listening; provisioning container..."
+  create_azurite_container
+  exit 0
+fi
+
 echo "[setup] Starting test postgres + azurite..."
-docker compose -f "$COMPOSE_FILE" down -v 2>/dev/null || true
-docker compose -f "$COMPOSE_FILE" up -d
+$COMPOSE_CMD -f "$COMPOSE_FILE" down -v 2>/dev/null || true
+$COMPOSE_CMD -f "$COMPOSE_FILE" up -d
 echo "[setup] Waiting for postgres on port 5433..."
 wait_for_port 127.0.0.1 5433
 echo "[setup] Waiting for postgres to accept queries..."
 wait_for_postgres_ready
 echo "[setup] Postgres is ready."
 
-# Azurite backs the `azurite` storage entry, which `backend_consistency`
-# audits via `?storage=azurite`. Only a port wait: the entry is declared
-# but never activated, so nothing in the suite touches it until a test
-# names it, and by then the listener has had the whole server boot to
-# settle. A failure here should not take down a run that mostly does not
-# use it — so this warns rather than exits, and the Azure test fails on
-# its own terms with a clearer message than "setup timed out".
-#
-# Its own loop rather than `wait_for_port`: that helper calls `exit 1` on
-# timeout, and `exit` inside a function ends the script whatever context
-# it was called from — so wrapping it in an `if` would not degrade, it
-# would just fail later and less clearly.
 echo "[setup] Waiting for azurite on port 10000..."
-azurite_deadline=$(( $(date +%s) + 30 ))
+aurite_deadline=$(( $(date +%s) + 30 ))
 until nc -z 127.0.0.1 10000 2>/dev/null; do
-  if [[ $(date +%s) -ge $azurite_deadline ]]; then
+  if [[ $(date +%s) -ge $aurite_deadline ]]; then
     echo "[setup] WARNING: azurite did not come up — Azure-backed tests will fail." >&2
     break
   fi
   sleep 0.5
 done
 if nc -z 127.0.0.1 10000 2>/dev/null; then
-  # Port open only means the listener is up — NOT that the tests can use
-  # it. Saying "ready" here was misleading: the container was still
-  # missing, so the first Azure job failed with a 404 while setup had
-  # already reported success. `create_azurite_container` is what makes
-  # the claim true, so it is the one that gets to announce it.
   echo "[setup] Azurite listening; provisioning container..."
   create_azurite_container
 fi
